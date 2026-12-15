@@ -16,6 +16,9 @@ underneath, and the only third-party dependency is a YAML parser.
 > what was built, why, the concepts behind it, exercises and interview
 > questions.
 
+> **Why it's built this way:** [the story behind the build](#the-story-behind-the-build)
+> covers the thinking, the tools I chose and the ones I passed on, and what I learned.
+
 ## What it can do
 
 - **Run isolated containers** with their own hostname, process tree, filesystem
@@ -191,6 +194,81 @@ networking between nodes (pods use the host network or an isolated loopback),
 no authentication on the API, no image pulling (images are directories on
 each node), and all components poll instead of using watches.
 [LEARNING.md](LEARNING.md) suggests how to add each of these as an exercise.
+
+## The story behind the build
+
+### Why I built it
+
+I could write a Kubernetes manifest, but I couldn't have explained what
+actually happens after `kubectl apply`: what a container is to the Linux
+kernel, how the scheduler picks a node, or why a pod comes back when its node
+dies. So I built a small orchestrator from the bottom up, on raw Linux
+primitives, until each of those questions had an answer I had written myself.
+
+### How I thought about it
+
+Bottom up, one layer per chapter in [LEARNING.md](LEARNING.md): a container
+runtime, a node agent, a control plane (API server, scheduler, controllers),
+a `kubectl`-like CLI, a demo with CI, and the engineering standards.
+
+The idea that ties it together is **reconciliation**: every component reads
+the desired state, compares it with what it observes, and takes one step to
+close the gap. Nobody tells the scheduler that a node died; it just stops
+seeing that node as Ready. Every component talks only to the API server.
+
+### The tools I chose, and the ones I didn't
+
+| Need | I chose | I passed on | Why |
+|---|---|---|---|
+| Containers | Linux namespaces, cgroups (v1 and v2) and `pivot_root`, called directly from Go | Docker or containerd underneath | A container is just a process the kernel has been told to lie to. Doing the steps runc does, in about 400 lines, is the only way to see every one |
+| Entering namespaces | Re-executing its own binary (`/proc/self/exe __init`) with clone flags | Calling `unshare()` from the running program | A Go program runs on many OS threads and `unshare` moves only one, so half the program would be inside the container. runc solves it the same way |
+| Start signal | A pipe that carries the config only after the child is in its cgroup | Starting the command right away | Otherwise there is a moment where the user's command runs with no limits |
+| State store | An in-memory store with a JSON snapshot written by temp file and atomic rename | etcd | One binary to run. The rename means a crash can never leave a half-written file |
+| Concurrent writes | Optimistic concurrency with a `resourceVersion` and `409 Conflict` | Locks held between read and write | The same answer as Kubernetes to the lost-update problem, with no locks held |
+| Watching for changes | Polling every 1 to 2 seconds | Watches and informers | Simple and robust at this size. With thousands of nodes it would melt the API server, which is why real Kubernetes uses watches, and why implementing one is listed as an exercise |
+| Dependencies | Go's standard library plus one YAML parser | | Less code I haven't read |
+
+### Trade-offs I accepted
+
+- **Killing the agent kills its containers.** The runtime sets `PDEATHSIG` so
+  a container dies with its parent. Real Kubernetes does the opposite with a
+  shim process, so restarting the kubelet doesn't restart your containers.
+  Re-adopting running containers is a documented exercise.
+- **It is a learning project, not a production system:** no networking
+  between nodes, no authentication on the API, no image pulling, and polling
+  instead of watches. The README lists each limit.
+
+### What I learned
+
+- **Fakes pass where reality fails.** Unit tests with fake containers passed,
+  but three real containers started at once from the same image raced on a
+  temporary `.oldroot` directory inside the shared image. Only a test with
+  real parallel containers found it; `pivot_root(".", ".")` needs no
+  directory at all.
+- **Strict rules find real problems.** Turning on 19 linters configured for
+  the NASA/JPL rules found 80 issues in code that passed all its tests,
+  including 41 unchecked errors (a cgroup could leak silently), HTTP servers
+  with no timeouts, and files created world-readable. Splitting the deployment
+  controller into a pure planning function made eight rollout cases testable
+  with plain data.
+
+### Skills this project shows
+
+**Hard skills:** Linux internals (namespaces, cgroups v1 and v2, `pivot_root`,
+`/proc`, signals), Go systems programming and concurrency, container runtime
+design, distributed control loops, scheduling (filter and score), rolling
+updates and self-healing, REST API design with optimistic concurrency, CLI
+design, integration tests that run as root with real containers, an
+end-to-end test of a whole cluster in one process, golangci-lint,
+govulncheck, CodeQL and automated releases.
+
+**Soft skills:** curiosity about the layer below the tool I use, honesty about
+scope and limits, turning a confusing system into something I can teach, and
+reading how real projects (runc, Kubernetes) solved a problem before
+inventing my own answer.
+
+I built this with Claude Code as a pair programmer. I set the direction, made
+the design calls, reviewed every change and held it to the checks above.
 
 ## License
 
